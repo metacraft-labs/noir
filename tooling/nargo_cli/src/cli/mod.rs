@@ -306,15 +306,16 @@ fn lock_workspace(
             .unwrap_or_else(|e| panic!("Expected {path_display} to exist: {e}"));
 
         if exclusive {
+            // Block only when the non-blocking attempt failed: Windows file
+            // locks are not reentrant, so locking again through the same
+            // handle after a successful `try_lock_*` waits for ever.
             if fs2::FileExt::try_lock_exclusive(&file).is_err() {
                 eprintln!("Waiting for lock on {path_display}...");
+                fs2::FileExt::lock_exclusive(&file)
+                    .unwrap_or_else(|e| panic!("Failed to lock {path_display}: {e}"));
             }
-            fs2::FileExt::lock_exclusive(&file)
-                .unwrap_or_else(|e| panic!("Failed to lock {path_display}: {e}"));
-        } else {
-            if fs2::FileExt::try_lock_shared(&file).is_err() {
-                eprintln!("Waiting for lock on {path_display}...",);
-            }
+        } else if fs2::FileExt::try_lock_shared(&file).is_err() {
+            eprintln!("Waiting for lock on {path_display}...",);
             fs2::FileExt::lock_shared(&file)
                 .unwrap_or_else(|e| panic!("Failed to lock {path_display}: {e}"));
         }
