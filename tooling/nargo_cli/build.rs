@@ -985,7 +985,7 @@ fn trace_{test_name}() {{
     let mut cmd = Command::cargo_bin("nargo").unwrap();
     cmd.arg("--program-dir").arg(test_program_dir_path.to_str().unwrap());
     cmd.arg("trace").arg("--out-dir").arg(temp_dir.path());
-    cmd.assert().success();
+    cmd.assert().code({status});
 
     let containers: Vec<_> = fs::read_dir(temp_dir.path())
         .expect("out-dir is readable")
@@ -999,6 +999,15 @@ fn trace_{test_name}() {{
 }}
 "#,
             test_dir = test_dir.display(),
+            // Their own assertion fails: recorded all the same, and then an error.
+            status = if matches!(
+                test_name.as_str(),
+                "a_7_looper" | "assert" | "assert_message" | "hoist_instructions"
+            ) {
+                1
+            } else {
+                0
+            },
         )
         .expect("Could not write templated test file.");
     }

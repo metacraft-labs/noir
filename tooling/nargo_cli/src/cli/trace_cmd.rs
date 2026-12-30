@@ -1,6 +1,8 @@
+use acvm::FieldElement;
 use bn254_blackbox_solver::Bn254BlackBoxSolver;
 use clap::Args;
 
+use nargo::NargoError;
 use nargo::ops::debug::{
     compile_options_for_debugging, compile_test_fn_for_debugging, get_test_function_for_debug,
     load_workspace_files, prepare_package_for_debug,
@@ -37,6 +39,9 @@ use super::NargoConfig;
 /// db-backend now accepts only the single-file `.ct` bundle for
 /// materialized traces.  See
 /// `codetracer-specs/Trace-Files/CTFS-Migration-Guide.md`.
+///
+/// A program that fails is recorded up to its failure; the command then exits
+/// with 1.
 #[derive(Debug, Clone, Args)]
 pub(crate) struct TraceCommand {
     /// The name of the toml file which contains the inputs for the prover
@@ -71,7 +76,8 @@ pub(crate) struct TraceCommand {
     /// `tests::test_x`. Only a test without parameters can be traced (one with
     /// parameters is a fuzz test, refused as `nargo debug` refuses it), so no
     /// prover inputs are read. A test that fails is traced up to its failure,
-    /// recorded as an error event, as a failing `main` is.
+    /// recorded as an error event, as a failing `main` is, and the command
+    /// exits with 1 after the trace is written.
     #[clap(long)]
     test_name: Option<String>,
 }
@@ -236,7 +242,7 @@ pub(crate) fn trace_program(
     let options = TraceOptions::with_workdir(std::env::current_dir().ok());
 
     begin_trace(&mut tracer, out_dir, &crate_name_string, options.workdir.as_deref());
-    if let Err(error) = noir_tracer::trace_circuit(
+    let failure = noir_tracer::trace_circuit(
         &Bn254BlackBoxSolver,
         &compiled_program.program.functions,
         &debug_artifact,
@@ -245,14 +251,57 @@ pub(crate) fn trace_program(
         &compiled_program.abi.error_types,
         &options,
         &mut tracer,
-    ) {
-        return Err(CliError::from(error));
-    };
+    )?;
 
-    match finish_trace(&mut tracer) {
-        Ok(()) => println!("Saved trace to {out_dir}"),
-        Err(err) => println!("Warning: trace writer failed to finalize CTFS container: {err}"),
+    report_outcome(finish_trace(&mut tracer), failure, out_dir)
+}
+
+/// What `nargo trace` answers once the recording is written. A program that
+/// failed has a recording and is an error all the same, as it is for
+/// `nargo execute`: the caller has no other way to know that it failed. A
+/// container that could not be finished is an error too.
+fn report_outcome(
+    finished: Result<(), Box<dyn std::error::Error>>,
+    failure: Option<NargoError<FieldElement>>,
+    out_dir: &str,
+) -> Result<(), CliError> {
+    if let Err(err) = finished {
+        let failure = failure
+            .map(|failure| format!("\nThe program failed too: {failure}"))
+            .unwrap_or_default();
+        return Err(CliError::Generic(format!(
+            "The trace in {out_dir} could not be finished: {err}{failure}"
+        )));
+    }
+    println!("Saved trace to {out_dir}");
+    failure.map_or(Ok(()), |failure| Err(CliError::from(failure)))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn a_failure() -> Option<NargoError<FieldElement>> {
+        Some(NargoError::CompilationError)
     }
 
-    Ok(())
+    #[test]
+    fn a_trace_that_could_not_be_finished_is_an_error() {
+        for (failure, named) in [(None, false), (a_failure(), true)] {
+            let said = report_outcome(Err("no space left".into()), failure, "out")
+                .expect_err("the container is not whole")
+                .to_string();
+            assert!(said.contains("no space left") && said.contains("out"), "{said}");
+            assert_eq!(said.contains("The program failed too"), named, "{said}");
+        }
+    }
+
+    #[test]
+    fn a_program_that_failed_is_an_error_and_one_that_ran_to_its_end_is_not() {
+        assert!(report_outcome(Ok(()), None, "out").is_ok());
+        assert!(matches!(
+            report_outcome(Ok(()), a_failure(), "out"),
+            Err(CliError::NargoError(NargoError::CompilationError))
+        ));
+    }
 }

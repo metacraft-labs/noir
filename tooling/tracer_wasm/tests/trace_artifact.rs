@@ -134,9 +134,15 @@ fn debug_artifact_for(test_name: &str, fixture: &str) -> Option<(String, String)
         .arg(&artifact_path)
         .output()
         .expect("nargo trace");
-    assert!(
-        out.status.success(),
-        "nargo trace failed for {fixture}: {}",
+    // These programs fail by an assertion of their own: recorded, and then an error.
+    let status = i32::from(matches!(
+        fixture,
+        "a_7_looper" | "assert" | "assert_message" | "hoist_instructions"
+    ));
+    assert_eq!(
+        out.status.code(),
+        Some(status),
+        "nargo trace of {fixture}: {}",
         String::from_utf8_lossy(&out.stderr)
     );
 

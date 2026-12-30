@@ -455,9 +455,12 @@ fn record_and_dump_full(test_name: &str, fixture: &str) -> Option<serde_json::Va
         .arg(&out_dir)
         .output()
         .expect("nargo trace invocation");
-    assert!(
-        nargo_status.status.success(),
-        "nargo trace failed for {}: stdout={} stderr={}",
+    // The fixture's own assertion fails: recorded, and then an error.
+    let status = if fixture == "assert" { 1 } else { 0 };
+    assert_eq!(
+        nargo_status.status.code(),
+        Some(status),
+        "nargo trace of {}: stdout={} stderr={}",
         fixture,
         String::from_utf8_lossy(&nargo_status.stdout),
         String::from_utf8_lossy(&nargo_status.stderr)
@@ -2293,8 +2296,8 @@ fn test_source_views_embed_the_compiled_source() {
 // A FAILING TEST STILL PRODUCES A TRACE. Tracing records an execution; it does
 // not adjudicate one. A test whose `assert` fails is traced up to the failure,
 // which is recorded as an `Error` io event — exactly how a failing `main` is
-// recorded (`test_assert_via_ct_print_full`) — and `nargo trace` exits 0
-// because the trace was written. A `#[test(should_fail)]` test is the same
+// recorded (`test_assert_via_ct_print_full`) — and `nargo trace` exits with 1
+// once the trace is written, as `nargo execute` does. A `#[test(should_fail)]` test is the same
 // execution: it fails, so its trace ends in the same `Error` event. The
 // expectation inversion that makes it a PASSING test is `nargo test`'s verdict,
 // and is deliberately not re-applied here: the trace says what ran.
@@ -2366,15 +2369,17 @@ fn io_event_kinds(doc: &serde_json::Value) -> Vec<String> {
         .collect()
 }
 
-/// Asserts the run succeeded and produced a trace, and returns it.
+/// Asserts the run produced a trace and ended with `status`, and returns the trace.
 fn expect_test_trace(
     result: (std::process::Output, Option<serde_json::Value>),
     test: &str,
+    status: i32,
 ) -> serde_json::Value {
     let (output, doc) = result;
-    assert!(
-        output.status.success(),
-        "nargo trace --test-name {test} failed: stdout={} stderr={}",
+    assert_eq!(
+        output.status.code(),
+        Some(status),
+        "nargo trace --test-name {test}: stdout={} stderr={}",
         String::from_utf8_lossy(&output.stdout),
         String::from_utf8_lossy(&output.stderr)
     );
@@ -2387,7 +2392,7 @@ fn test_trace_test_name_traces_the_named_test_instead_of_main() {
     let Some(result) = trace_test_and_dump(name, "test_functions", "test_passes") else {
         return;
     };
-    let doc = expect_test_trace(result, "test_passes");
+    let doc = expect_test_trace(result, "test_passes", 0);
 
     // The traced entry point is the test, and `main` never ran.
     let functions = string_array(&doc, "functions");
@@ -2421,7 +2426,7 @@ fn test_trace_test_name_records_a_failing_test_up_to_its_failure() {
     let Some(result) = trace_test_and_dump(name, "test_functions", "test_fails") else {
         return;
     };
-    let doc = expect_test_trace(result, "test_fails");
+    let doc = expect_test_trace(result, "test_fails", 1);
     let calls = observed_call_sequence(&doc);
     assert_eq!(calls[1], "test_fails", "calls={calls:?}");
     // The failed `assert` is recorded as the run's one Error event, exactly as
@@ -2435,7 +2440,7 @@ fn test_trace_test_name_records_a_should_fail_test_as_the_failure_it_is() {
     let Some(result) = trace_test_and_dump(name, "test_functions", "test_should_fail") else {
         return;
     };
-    let doc = expect_test_trace(result, "test_should_fail");
+    let doc = expect_test_trace(result, "test_should_fail", 1);
     assert_eq!(observed_call_sequence(&doc)[1], "test_should_fail");
     // The execution failed — which is what makes it a passing should_fail test
     // under `nargo test`, and what the trace records.
@@ -2449,7 +2454,7 @@ fn test_trace_test_name_accepts_the_qualified_and_the_bare_name() {
         let Some(result) = trace_test_and_dump(name, "test_functions", test) else {
             return;
         };
-        let doc = expect_test_trace(result, test);
+        let doc = expect_test_trace(result, test, 0);
         assert_eq!(observed_call_sequence(&doc)[1], "test_nested", "via {test}");
         assert_eq!(io_event_kinds(&doc), Vec::<String>::new(), "via {test}");
     }

@@ -545,16 +545,14 @@ fn an_injected_executor_refuses_an_unserved_oracle_by_name() {
     // WHAT `trace_circuit` DOES WITH AN EXECUTION ERROR, MEASURED RATHER THAN ASSUMED, because a
     // reader of this file will otherwise expect the opposite.
     //
-    // The step loop's error arms all `break` and the function returns `Ok(())`: a recorder records
+    // The step loop's error arms all `break` and the function returns `Ok`: a recorder records
     // what happened, including that the program stopped, and the caller's `Result` is about
-    // whether RECORDING succeeded. The generic arm logs through `tracing::error!` and nothing
-    // else. So the refusal is observable in two places and the return value is not one of them —
-    // the executor's own ledger, and the length of the trace.
-    assert!(
-        result.is_ok(),
-        "trace_circuit's Result is about recording, not about the program: {:?}",
-        result.err().map(|e| e.to_string())
-    );
+    // whether RECORDING succeeded. The program's error is the `Ok` value. This one takes the
+    // generic arm, which writes no event, so that value is what tells a caller of it.
+    let failure = result
+        .expect("trace_circuit's Result is about recording, not about the program")
+        .expect("the program was stopped by the refusal");
+    assert!(failure.to_string().contains("m38_void_probe"), "{failure}");
 
     let refused_steps = sink.lines.iter().filter(|l| l.starts_with("step ")).count();
 
@@ -587,6 +585,7 @@ fn an_injected_executor_refuses_an_unserved_oracle_by_name() {
         &mut served_sink,
         Some(Box::new(serving)),
     )
+    .map(|failure| assert!(failure.is_none(), "the served program ran to its end"))
     .expect("the served arm records");
 
     assert!(
@@ -636,10 +635,11 @@ fn the_default_executor_answers_an_unimplemented_void_oracle_with_an_empty_resul
         &mut sink,
     );
 
+    let failure = result.expect("the run is recorded");
     assert!(
-        result.is_ok(),
+        failure.is_none(),
         "the default executor answers an unimplemented void oracle rather than refusing it; got {:?}",
-        result.err().map(|e| e.to_string())
+        failure.map(|e| e.to_string())
     );
     assert!(
         sink.lines.iter().any(|l| l.starts_with("step ")),

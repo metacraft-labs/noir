@@ -616,6 +616,12 @@ impl TraceOptions {
     }
 }
 
+/// Record the execution of `circuit` into `tracer`.
+///
+/// The `Result` is about recording. A program that fails, by an assertion or by
+/// any other execution error, is recorded up to that point and its error is the
+/// `Ok` value; `None` means the program ran to its end. In both cases the caller
+/// still has to finish the trace.
 pub fn trace_circuit<B: BlackBoxFunctionSolver<FieldElement>>(
     blackbox_solver: &B,
     circuit: &[Circuit<FieldElement>],
@@ -625,7 +631,7 @@ pub fn trace_circuit<B: BlackBoxFunctionSolver<FieldElement>>(
     error_types: &BTreeMap<ErrorSelector, AbiErrorType>,
     options: &TraceOptions,
     tracer: &mut dyn TraceSink,
-) -> Result<(), NargoError<FieldElement>> {
+) -> Result<Option<NargoError<FieldElement>>, NargoError<FieldElement>> {
     trace_circuit_with_executor(
         blackbox_solver,
         circuit,
@@ -655,7 +661,7 @@ pub fn trace_circuit_with_executor<'a, B: BlackBoxFunctionSolver<FieldElement>>(
     options: &TraceOptions,
     tracer: &mut dyn TraceSink,
     foreign_call_executor: Option<Box<dyn DebugForeignCallExecutor + 'a>>,
-) -> Result<(), NargoError<FieldElement>> {
+) -> Result<Option<NargoError<FieldElement>>, NargoError<FieldElement>> {
     let mut tracing_context = TracingContext::with_executor(
         blackbox_solver,
         circuit,
@@ -667,7 +673,7 @@ pub fn trace_circuit_with_executor<'a, B: BlackBoxFunctionSolver<FieldElement>>(
 
     if tracing_context.debug_context.get_current_debug_location().is_none() {
         warn!("circuit contains no opcodes; generating no trace");
-        return Ok(());
+        return Ok(None);
     }
 
     // Column-aware replay navigation: opt the writer into the
@@ -790,7 +796,7 @@ pub fn trace_circuit_with_executor<'a, B: BlackBoxFunctionSolver<FieldElement>>(
     }
 
     let _ = TraceSink::ensure_type_id(tracer, TypeKind::None, "None");
-    loop {
+    let failure = loop {
         let source_locations = match tracing_context.step_debugger() {
             DebugStepResult::Finished => {
                 // `main` can leave its instrumented frame without another source pause,
@@ -804,51 +810,51 @@ pub fn trace_circuit_with_executor<'a, B: BlackBoxFunctionSolver<FieldElement>>(
                 }) {
                     register_return(tracer, &tracing_context.saved_return_value);
                 }
-                break;
+                break None;
             }
-            DebugStepResult::Error(err) => match &err {
-                NargoError::ExecutionError(ExecutionError::SolvingError(
-                    OpcodeResolutionError::BrilligFunctionFailed {
-                        function_id,
-                        call_stack,
+            DebugStepResult::Error(err) => {
+                match &err {
+                    NargoError::ExecutionError(ExecutionError::SolvingError(
+                        OpcodeResolutionError::BrilligFunctionFailed {
+                            function_id,
+                            call_stack,
+                            payload,
+                        },
+                        _,
+                    )) => {
+                        handle_function_error(
+                            function_id,
+                            call_stack,
+                            payload.as_ref(),
+                            error_types,
+                            &err,
+                            &mut tracing_context,
+                            tracer,
+                        );
+                    }
+                    NargoError::ExecutionError(ExecutionError::AssertionFailed(
                         payload,
-                    },
-                    _,
-                )) => {
-                    handle_function_error(
-                        function_id,
                         call_stack,
-                        payload.as_ref(),
-                        error_types,
-                        &err,
-                        &mut tracing_context,
-                        tracer,
-                    );
-                    break;
+                        Some(function_id),
+                    )) => {
+                        let opcode_locations =
+                            call_stack.iter().map(|loc| loc.opcode_location).collect::<Vec<_>>();
+                        handle_function_error(
+                            function_id,
+                            &opcode_locations,
+                            Some(payload),
+                            error_types,
+                            &err,
+                            &mut tracing_context,
+                            tracer,
+                        );
+                    }
+                    _ => {
+                        error!("{err}");
+                    }
                 }
-                NargoError::ExecutionError(ExecutionError::AssertionFailed(
-                    payload,
-                    call_stack,
-                    Some(function_id),
-                )) => {
-                    let opcode_locations =
-                        call_stack.iter().map(|loc| loc.opcode_location).collect::<Vec<_>>();
-                    handle_function_error(
-                        function_id,
-                        &opcode_locations,
-                        Some(payload),
-                        error_types,
-                        &err,
-                        &mut tracing_context,
-                        tracer,
-                    );
-                    break;
-                }
-                _ => {
-                    error!("{err}");
-                    break;
-                }
-            },
+                break Some(err);
+            }
             DebugStepResult::Paused(source_location) => source_location,
         };
 
@@ -858,13 +864,13 @@ pub fn trace_circuit_with_executor<'a, B: BlackBoxFunctionSolver<FieldElement>>(
 
         // This update is intentionally explicit here, to show what drives the loop.
         tracing_context.source_locations = source_locations;
-    }
+    };
 
     // Every `break` above lands here — the end of the program, and each error arm — so a call
     // still waiting for its parameters is written before the trace is closed.
     tracing_context.finish_pending_call(tracer);
 
-    Ok(())
+    Ok(failure)
 }
 
 fn handle_function_error<F, B: BlackBoxFunctionSolver<FieldElement>>(

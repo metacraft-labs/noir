@@ -90,6 +90,8 @@ pub fn trace_compiled_program(
         options,
         sink,
     )
+    // The recording holds what a program that failed did up to its failure.
+    .map(|_failure| ())
     .map_err(|e: nargo::NargoError<FieldElement>| TraceError::Execution(e.to_string()))
 }
 
